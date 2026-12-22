@@ -1,5 +1,5 @@
 import asyncio
-# import json
+import inspect
 import logging
 import queue
 import re
@@ -14,7 +14,12 @@ from maxibot import apihelper, util
 from maxibot.apihelper import Api
 from maxibot.types import Message, CallbackQuery, InputMedia, Update
 from maxibot.types import UpdateType, InlineKeyboardMarkup
-from maxibot.util import extract_command, get_text, get_parse_mode, get_edit_message_data
+from maxibot.util import (
+    extract_command,
+    get_text,
+    get_parse_mode,
+    get_edit_message_data,
+)
 from maxibot.exceptions import (
     MaxApiException,
     MaxApiHTTPException,
@@ -24,7 +29,7 @@ from maxibot.exceptions import (
 )
 from maxibot.core.network.polling import Polling
 from maxibot.core.network.webhook import WebhookServer
-
+from .middleware import BaseMiddleware, ContinueHandling, SkipHandler, CancelUpdate
 
 HandlerFunc = Callable[[Message], None]
 
@@ -39,17 +44,33 @@ _TELEBOT_UPDATE_TYPES = {
 # Типы обновлений telebot, которых в MAX нет (каналы, инлайн-режим, платежи,
 # опросы, реакции): такой middleware регистрируется вхолостую с предупреждением,
 # чтобы перенесённый бот запускался — как с inline_handler
-_TELEBOT_ONLY_UPDATE_TYPES = frozenset((
-    "channel_post", "edited_channel_post", "inline_query", "chosen_inline_result",
-    "shipping_query", "pre_checkout_query", "poll", "poll_answer", "my_chat_member",
-    "chat_member", "chat_join_request", "message_reaction", "message_reaction_count",
-    "chat_boost", "removed_chat_boost",
-))
+_TELEBOT_ONLY_UPDATE_TYPES = frozenset(
+    (
+        "channel_post",
+        "edited_channel_post",
+        "inline_query",
+        "chosen_inline_result",
+        "shipping_query",
+        "pre_checkout_query",
+        "poll",
+        "poll_answer",
+        "my_chat_member",
+        "chat_member",
+        "chat_join_request",
+        "message_reaction",
+        "message_reaction_count",
+        "chat_boost",
+        "removed_chat_boost",
+    )
+)
 
 # Типы обновлений, у которых есть свой объект (Message или CallbackQuery)
 _OBJECT_UPDATE_TYPES = (
-    UpdateType.MESSAGE_CREATED, UpdateType.BOT_STARTED, UpdateType.BOT_ADDED,
-    UpdateType.MESSAGE_EDITED, UpdateType.MESSAGE_CALLBACK,
+    UpdateType.MESSAGE_CREATED,
+    UpdateType.BOT_STARTED,
+    UpdateType.BOT_ADDED,
+    UpdateType.MESSAGE_EDITED,
+    UpdateType.MESSAGE_CALLBACK,
 )
 
 logger = logging.getLogger("maxibot")
@@ -75,9 +96,7 @@ class _WorkerPool:
         self._queue = queue.Queue()
         self._threads = []
         for i in range(num_threads):
-            thread = threading.Thread(
-                target=self._worker, name=f"maxibot-worker_{i}", daemon=True
-            )
+            thread = threading.Thread(target=self._worker, name=f"maxibot-worker_{i}", daemon=True)
             thread.start()
             self._threads.append(thread)
 
@@ -101,13 +120,14 @@ class MaxiBot:
     """
     Главный класс бота
     """
+
     def __init__(
         self,
         token: str,
         parse_mode: Optional[str] = None,
         threaded: bool = True,
         skip_pending: bool = False,
-        num_threads: int = 2
+        num_threads: int = 2,
     ):
         """
         Метод инициализации бота
@@ -173,6 +193,7 @@ class MaxiBot:
         # Как в telebot, регистрация требует apihelper.ENABLE_MIDDLEWARE = True
         self.typed_middleware_handlers: Dict[str, List[Callable]] = {t: [] for t in util.update_types}
         self.default_middleware_handlers: List[Callable] = []
+        self.use_class_middlewares = True
         self.poll = None
         self._webhook: WebhookServer = None
         self.is_running = False
@@ -196,9 +217,13 @@ class MaxiBot:
         :param filters: Description
         """
         return {
-            'function': handler,
-            'filters': {ftype: fvalue for ftype, fvalue in filters.items() if fvalue is not None}
+            "function": handler,
+            "filters": {ftype: fvalue for ftype, fvalue in filters.items() if fvalue is not None},
         }
+
+    def _test_message_handler(self, handler, message):
+        """Алиас для _check_filters — совместимость с telebot-кодом."""
+        return self._check_filters(context=message, handler=handler)
 
     def polling(self, allowed_updates: Optional[List[str]] = None):
         """
@@ -235,7 +260,7 @@ class MaxiBot:
         restart_on_change: Optional[bool] = False,
         path_to_watch: Optional[str] = None,
         *args,
-        **kwargs
+        **kwargs,
     ):
         """
         Запускает polling в бесконечном цикле с обработкой исключений,
@@ -349,7 +374,7 @@ class MaxiBot:
         regexp: Optional[str] = None,
         func: Optional[Callable] = None,
         content_types: Optional[List[str]] = None,
-        chat_types: Optional[List[str]] = None
+        chat_types: Optional[List[str]] = None,
     ):
         """
         Декоратор для регистрации обработчика текстовых сообщений по шаблону
@@ -357,6 +382,7 @@ class MaxiBot:
         :param pattern: Шаблон текста (точное совпадение или регулярное выражение)
         :type pattern: str
         """
+
         def decorator(funcs: HandlerFunc):
             handler_dict = self._build_handler_dict(
                 funcs,
@@ -364,10 +390,11 @@ class MaxiBot:
                 regexp=regexp,
                 func=func,
                 content_types=content_types,
-                chat_types=chat_types
+                chat_types=chat_types,
             )
             self.message_handlers.append(handler_dict)
             return funcs
+
         return decorator
 
     def middleware_handler(self, update_types: Optional[List[str]] = None):
@@ -427,6 +454,7 @@ class MaxiBot:
         :return: Декоратор, возвращающий функцию без изменений
         :rtype: Callable
         """
+
         def decorator(handler):
             self.add_middleware_handler(handler, update_types)
             return handler
@@ -452,6 +480,8 @@ class MaxiBot:
                 "Middleware выключены. Как в telebot, до регистрации выполните "
                 "apihelper.ENABLE_MIDDLEWARE = True (from maxibot import apihelper)"
             )
+        if update_types is None:
+            update_types = getattr(handler, "update_types", None)
         if not update_types:
             self.default_middleware_handlers.append(handler)
             return
@@ -479,12 +509,14 @@ class MaxiBot:
             if resolved:
                 logger.warning(
                     "Middleware %s: обновлений %s в MAX нет, для них он вызван не будет",
-                    name, ", ".join(unsupported)
+                    name,
+                    ", ".join(unsupported),
                 )
             else:
                 logger.warning(
-                    "Middleware %s зарегистрирован, но никогда не будет вызван: "
-                    "обновлений %s в MAX нет", name, ", ".join(unsupported)
+                    "Middleware %s зарегистрирован, но никогда не будет вызван: " "обновлений %s в MAX нет",
+                    name,
+                    ", ".join(unsupported),
                 )
         # алиас и имя MAX в одном списке ('message', 'message_created') — одна регистрация
         for update_type in dict.fromkeys(resolved):
@@ -507,16 +539,18 @@ class MaxiBot:
         """
         self.add_middleware_handler(callback, update_types)
 
-    def run_handler(self, context: Message, message_handlers: List[Dict]):
+    def run_handler(self, context: Message, message_handlers: List[Dict], data: dict = None):
         """
         Метод запуска обработчиков событий текстового сообщения
 
         :param context: Description
         :type context: Context
         """
+        data = data or {}
         for handler in message_handlers:
             if self._check_filters(context=context, handler=handler):
-                self._exec_task(handler.get("function"), context)
+                func = handler.get("function")
+                self._exec_task(func, context, **data)
                 break
 
     def _test_filter(self, message_filter: str, filter_value: List, context: Message):
@@ -532,17 +566,24 @@ class MaxiBot:
         """
 
         text = context.text
-        if message_filter == 'content_types':
+        if message_filter == "content_types":
             return context.content_type in filter_value
-        if message_filter == 'regexp':
+        if message_filter == "regexp":
             return re.search(filter_value, text, re.IGNORECASE)
-        elif message_filter == 'commands':
+        elif message_filter == "commands":
             return extract_command(text) in filter_value
-        elif message_filter == 'chat_types':
+        elif message_filter == "chat_types":
             return context.chat.type in filter_value
-        elif message_filter == 'func':
+        elif message_filter == "func":
             # print("FUUUUUUUUUUUUUUUUUUUUUUUUNCCCCCCCCCCCCCCCCC")
             return filter_value(context)
+        return False
+
+    def _handle_exception(self, exception):
+        """
+        Обработчик исключений хендлеров (аналог telebot).
+        Возвращает True, если исключение обработано (не логировать).
+        """
         return False
 
     def _check_filters(self, context, handler: Dict):
@@ -552,14 +593,14 @@ class MaxiBot:
         :param context: Сообщение
         :type context: Context
         """
-        if handler['filters']:
+        if handler["filters"]:
             if isinstance(context, CallbackQuery):
                 # Сначала проверяем фильтр по data
-                if 'data' in handler['filters']:
-                    filter_data = handler['filters']['data']
+                if "data" in handler["filters"]:
+                    filter_data = handler["filters"]["data"]
                     if context.data != filter_data:
                         return False
-                func_filter = handler['filters'].get('func')
+                func_filter = handler["filters"].get("func")
                 if func_filter:
                     try:
                         return func_filter(context)
@@ -569,7 +610,7 @@ class MaxiBot:
 
                 return True
             elif isinstance(context, Message):
-                for message_filter, filter_value in handler['filters'].items():
+                for message_filter, filter_value in handler["filters"].items():
                     if filter_value is None:
                         continue
                     if not self._test_filter(message_filter, filter_value, context):
@@ -577,19 +618,19 @@ class MaxiBot:
                 return True
             return False
 
-    def _process_text_message(self, context: Message):
+    def _process_text_message(self, context: Message, data: dict = None):
         """
         Обрабатывает входящее сообщение
 
         :param context: Контекст обновления
         :type context: Context
         """
-        # if text.startswith("/"):
-        #     print("Command send. Do nothing now))")
-        self.run_handler(context=context, message_handlers=self.message_handlers)
-        # for pattern, handler in self.message_handlers:
-        #     if pattern == text or re.search(pattern, text):
-        #         handler(context)
+
+        self.run_handler(
+            context=context,
+            message_handlers=self.message_handlers,
+            data=data,
+        )
 
     def process_middlewares(self, update: Update) -> bool:
         """
@@ -613,7 +654,10 @@ class MaxiBot:
         :rtype: bool
         """
         if update.message is not None:
-            context, types = update.message, [UpdateType.MESSAGE_CREATED, update.update_type]
+            context, types = update.message, [
+                UpdateType.MESSAGE_CREATED,
+                update.update_type,
+            ]
         elif update.edited_message is not None:
             context, types = update.edited_message, [UpdateType.MESSAGE_EDITED]
         elif update.callback_query is not None:
@@ -630,14 +674,160 @@ class MaxiBot:
                 if middleware not in typed:
                     typed.append(middleware)
         calls = [(m, context) for m in typed] + [(m, update) for m in self.default_middleware_handlers]
+
+        data = {}
+        executed = []
         for middleware, ctx in calls:
             try:
-                middleware(self, ctx)
+                if isinstance(middleware, BaseMiddleware):
+                    result = middleware.pre_process(ctx, data)
+                    if isinstance(result, CancelUpdate):
+                        return False
+                    if isinstance(result, SkipHandler):
+                        self._pending_post_middlewares = executed + [(middleware, ctx)]
+                        self._pending_middleware_data = data
+                        return True
+                    executed.append((middleware, ctx))
+                else:
+                    middleware(self, ctx)
+            except SkipHandler:
+                return False
             except Exception:
                 name = getattr(middleware, "__qualname__", repr(middleware))
                 print(f"Error in middleware {name}, update skipped: {traceback.format_exc()}")
                 return False
+        self._pending_post_middlewares = executed
+        self._pending_middleware_data = data
         return True
+
+    def _run_middlewares_and_handler(self, message, handlers, middlewares, update_type):
+        """
+        This method is made to run handlers and middlewares in queue.
+
+        :param message: received message (update part) to process with handlers and/or middlewares
+        :param handlers: all created handlers (not filtered)
+        :param middlewares: middlewares that should be executed (already filtered)
+        :param update_type: handler/update type (Update field name)
+        :return:
+        """
+        if not self.use_class_middlewares:
+            if handlers:
+                for handler in handlers:
+                    if self._test_message_handler(handler, message):
+                        if handler.get("pass_bot", False):
+                            result = handler["function"](message, bot=self)
+                        else:
+                            result = handler["function"](message)
+                        if not isinstance(result, ContinueHandling):
+                            break
+            return
+
+        data = {}
+        handler_error = None
+        skip_handlers = False
+
+        if middlewares:
+            for middleware in middlewares:
+                if middleware.update_sensitive:
+                    if hasattr(middleware, f"pre_process_{update_type}"):
+                        result = getattr(middleware, f"pre_process_{update_type}")(message, data)
+                    else:
+                        logger.error(
+                            "Middleware {} does not have pre_process_{} method. pre_process function execution was skipped.".format(
+                                middleware.__class__.__name__, update_type
+                            )
+                        )
+                        result = None
+                else:
+                    result = middleware.pre_process(message, data)
+                if isinstance(result, CancelUpdate):
+                    return
+                elif isinstance(result, SkipHandler):
+                    skip_handlers = True
+
+        if handlers and not skip_handlers:
+            try:
+                for handler in handlers:
+                    params = []
+                    process_handler = self._test_message_handler(handler, message)
+                    if not process_handler:
+                        continue
+                    for i in inspect.signature(handler["function"]).parameters:
+                        params.append(i)
+                    if len(params) == 1:
+                        result = handler["function"](message)
+                    elif "data" in params:
+                        if len(params) == 2:
+                            result = handler["function"](message, data)
+                        elif len(params) == 3:
+                            result = handler["function"](message, data=data, bot=self)
+                        else:
+                            logger.error(
+                                "It is not allowed to pass data and values inside data to the handler. Check your handler: {}".format(
+                                    handler["function"]
+                                )
+                            )
+                            return
+                    else:
+                        data_copy = data.copy()
+                        for key in list(data_copy):
+                            if key not in params:
+                                del data_copy[key]
+                        if handler.get("pass_bot"):
+                            data_copy["bot"] = self
+                        if len(data_copy) > len(params) - 1:
+                            logger.error(
+                                "You are passing more parameters than the handler needs. Check your handler: {}".format(
+                                    handler["function"]
+                                )
+                            )
+                            return
+                        result = handler["function"](message, **data_copy)
+                    if not isinstance(result, ContinueHandling):
+                        break
+            except Exception as e:
+                handler_error = e
+                handled = self._handle_exception(e)
+                if not handled:
+                    logger.error(str(e))
+                    logger.debug("Exception traceback:\n%s", traceback.format_exc())
+
+        if middlewares:
+            for middleware in middlewares:
+                if middleware.update_sensitive:
+                    if hasattr(middleware, f"post_process_{update_type}"):
+                        getattr(middleware, f"post_process_{update_type}")(message, data, handler_error)
+                    else:
+                        logger.error(
+                            "Middleware: {} does not have post_process_{} method. Post process function was not executed.".format(
+                                middleware.__class__.__name__, update_type
+                            )
+                        )
+                else:
+                    middleware.post_process(message, data, handler_error)
+
+    def _get_middlewares_for(self, update: Update) -> List:
+        """Возвращает список BaseMiddleware для данного обновления."""
+        if update.message is not None:
+            types = [UpdateType.MESSAGE_CREATED, update.update_type]
+        elif update.edited_message is not None:
+            types = [UpdateType.MESSAGE_EDITED]
+        elif update.callback_query is not None:
+            types = [UpdateType.MESSAGE_CALLBACK]
+        else:
+            types = [update.update_type]
+        result = []
+        seen = set()
+        for t in types:
+            for m in self.typed_middleware_handlers.get(t, []):
+                if isinstance(m, BaseMiddleware) and id(m) not in seen:
+                    seen.add(id(m))
+                    result.append(m)
+        for m in self.default_middleware_handlers:
+            if isinstance(m, BaseMiddleware) and id(m) not in seen:
+                seen.add(id(m))
+                result.append(m)
+        return result
 
     def _process_update(self, update: Dict[str, Any]):
         """
@@ -650,7 +840,10 @@ class MaxiBot:
         try:
             update_type = update.get("update_type")
             has_handlers = update_type in (
-                UpdateType.MESSAGE_CREATED, UpdateType.BOT_STARTED, UpdateType.BOT_ADDED, UpdateType.MESSAGE_CALLBACK
+                UpdateType.MESSAGE_CREATED,
+                UpdateType.BOT_STARTED,
+                UpdateType.BOT_ADDED,
+                UpdateType.MESSAGE_CALLBACK,
             )
             if not has_handlers and not (
                 self.default_middleware_handlers or self.typed_middleware_handlers.get(update_type)
@@ -661,43 +854,64 @@ class MaxiBot:
             upd = Update(update, self.api)
             if not self.process_middlewares(upd):
                 return
+
             if upd.message is not None:
-                # атомарный pop вместо `in` + pop: clear_step_handler может
-                # выполняться в воркере параллельно и убрать ключ между
-                # проверкой и извлечением — сообщение тогда потерялось бы
                 handler = self._next_steps.pop(upd.message.from_user.id, None)
                 if handler is not None:
                     self._exec_task(handler.callback, upd.message, *handler.args, **handler.kwargs)
                 else:
-                    self._process_text_message(upd.message)
+                    self._run_middlewares_and_handler(
+                        message=upd.message,
+                        handlers=self.message_handlers,
+                        middlewares=self._get_middlewares_for(upd),
+                        update_type=upd.update_type,
+                    )
             elif upd.callback_query is not None:
-                print("Processing message_callback...")
-                self._process_callback_query(upd.callback_query)
+                self._run_middlewares_and_handler(
+                    message=upd.callback_query,
+                    handlers=self.callback_query_handlers,
+                    middlewares=self._get_middlewares_for(upd),
+                    update_type=UpdateType.MESSAGE_CALLBACK,
+                )
+
         except Exception:
             print(f"Error while processing update: {traceback.format_exc()}")
+
+    def _run_post_middlewares(self, update, exception):
+        """Вызывает post_process для BaseMiddleware, прошедших pre_process."""
+        executed = getattr(self, "_pending_post_middlewares", [])
+        data = getattr(self, "_pending_middleware_data", {})
+        self._pending_post_middlewares = []
+        self._pending_middleware_data = {}
+        for middleware, ctx in executed:
+            try:
+                middleware.post_process(ctx, data, exception)
+            except Exception:
+                name = getattr(middleware, "__qualname__", repr(middleware))
+                print(f"Error in middleware post_process {name}: {traceback.format_exc()}")
 
     def _exec_task(self, task: Callable, *args, **kwargs):
         """
         Выполняет пользовательский обработчик: при threaded=True — в пуле
-        потоков (как telebot), иначе синхронно в текущем потоке. Фильтры
-        при этом всегда проверяются в потоке поллинга, в пул уходит
-        только сам обработчик.
+        потоков, иначе синхронно.
         """
         if getattr(self, "_worker_pool", None):
             self._worker_pool.submit(self._run_task, task, *args, **kwargs)
         else:
             self._run_task(task, *args, **kwargs)
 
-    @staticmethod
-    def _run_task(task: Callable, *args, **kwargs):
+    def _run_task(self, task: Callable, *args, **kwargs):
         """
-        Вызов обработчика с перехватом ошибок: исключение в потоке пула
-        иначе молча потерялось бы внутри Future.
+        Вызов обработчика с перехватом ошибок и вызовом post_process.
         """
+        exc = None
         try:
             task(*args, **kwargs)
-        except Exception:
+        except Exception as e:
+            exc = e
             print(f"Error while processing update: {traceback.format_exc()}")
+        finally:
+            self._run_post_middlewares(None, exc)
 
     def _resolve_parse_mode(self, parse_mode, default=None):
         """
@@ -736,12 +950,7 @@ class MaxiBot:
         :param kwargs:
         """
 
-        handler = StepHandler(
-            callback=callback,
-            args=args,
-            kwargs=kwargs,
-            timestamp=time.time()
-        )
+        handler = StepHandler(callback=callback, args=args, kwargs=kwargs, timestamp=time.time())
         self._next_steps[message.from_user.id] = handler
 
     def clear_step_handler(self, message: Message) -> None:
@@ -787,7 +996,7 @@ class MaxiBot:
         self,
         url: str,
         secret: Optional[str] = None,
-        allowed_updates: Optional[List[str]] = None
+        allowed_updates: Optional[List[str]] = None,
     ) -> dict:
         """
         Регистрирует webhook в MAX API.
@@ -818,7 +1027,7 @@ class MaxiBot:
         port: int = 443,
         secret: Optional[str] = None,
         webhook_url: Optional[str] = None,
-        allowed_updates: Optional[List[str]] = None
+        allowed_updates: Optional[List[str]] = None,
     ):
         """
         Запускает локальный HTTP-сервер для приёма обновлений через webhook.
@@ -852,6 +1061,7 @@ class MaxiBot:
 
         try:
             import time
+
             while self.is_running:
                 time.sleep(0.5)
         except KeyboardInterrupt:
@@ -876,7 +1086,7 @@ class MaxiBot:
                     text=text,
                     attachments=attachments,
                     parse_mode=parse_mode,
-                    disable_link_preview=disable_link_preview
+                    disable_link_preview=disable_link_preview,
                 )
                 break
             except MaxApiException as exc:
@@ -887,7 +1097,7 @@ class MaxiBot:
                         f"MAX API не принял сообщение за {self.send_retry_timeout} c "
                         f"(вложение не обработано): {exc}",
                         function_name=getattr(exc, "function_name", None),
-                        result=getattr(exc, "result", None)
+                        result=getattr(exc, "result", None),
                     ) from exc
                 time.sleep(pause)
                 pause = min(pause + 1, 5)
@@ -959,7 +1169,7 @@ class MaxiBot:
         caption: Optional[str] = None,
         parse_mode: Optional[str] = None,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
-        disable_web_page_preview: Optional[bool] = None
+        disable_web_page_preview: Optional[bool] = None,
     ):
         """
         Отправляет сообщение с фото
@@ -992,20 +1202,24 @@ class MaxiBot:
         """
 
         if self._check_text_length(text=caption):
-            raise ValueError(f'caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}')
+            raise ValueError(f"caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}")
         final_attachments = []
         if isinstance(photo, InputMedia):
             final_attachments.append(photo.to_dict(api=self.api))
         else:
             final_attachments.append(InputMedia(media=photo).to_dict(api=self.api))
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
-        return self._send_attachments(chat_id, caption, final_attachments,
-                                      self._resolve_parse_mode(parse_mode),
-                                      disable_link_preview=disable_web_page_preview)
+        return self._send_attachments(
+            chat_id,
+            caption,
+            final_attachments,
+            self._resolve_parse_mode(parse_mode),
+            disable_link_preview=disable_web_page_preview,
+        )
 
     def send_media_group(
         self,
@@ -1014,7 +1228,7 @@ class MaxiBot:
         caption: Optional[str] = None,
         parse_mode: Optional[str] = None,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
-        disable_web_page_preview: Optional[bool] = None
+        disable_web_page_preview: Optional[bool] = None,
     ):
         """
         Отправляет сообщение с фото
@@ -1045,7 +1259,7 @@ class MaxiBot:
         """
 
         if self._check_text_length(text=caption):
-            raise ValueError(f'caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}')
+            raise ValueError(f"caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}")
         final_attachments = []
         for photo in media:
             if isinstance(photo, InputMedia):
@@ -1053,13 +1267,17 @@ class MaxiBot:
             else:
                 final_attachments.append(InputMedia(media=photo).to_dict(api=self.api))
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
-        return self._send_attachments(chat_id, caption, final_attachments,
-                                      self._resolve_parse_mode(parse_mode),
-                                      disable_link_preview=disable_web_page_preview)
+        return self._send_attachments(
+            chat_id,
+            caption,
+            final_attachments,
+            self._resolve_parse_mode(parse_mode),
+            disable_link_preview=disable_web_page_preview,
+        )
 
     def send_document(
         self,
@@ -1069,7 +1287,7 @@ class MaxiBot:
         parse_mode: Optional[str] = None,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
         visible_file_name: Optional[str] = None,
-        disable_web_page_preview: Optional[bool] = None
+        disable_web_page_preview: Optional[bool] = None,
     ):
         """
         Отправляет сообщение с файлом
@@ -1100,7 +1318,7 @@ class MaxiBot:
         """
 
         if self._check_text_length(text=caption):
-            raise ValueError(f'caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}')
+            raise ValueError(f"caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}")
         if isinstance(document, str) and document.startswith(("http://", "https://")):
             raise ValueError(
                 "MAX принимает URL только для изображений (send_photo). "
@@ -1114,14 +1332,16 @@ class MaxiBot:
                 InputMedia(type="file", media=document).to_dict(api=self.api, file_name=visible_file_name)
             )
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
         return self._send_attachments(
-            chat_id, caption, final_attachments,
+            chat_id,
+            caption,
+            final_attachments,
             self._resolve_parse_mode(parse_mode),
-            disable_link_preview=disable_web_page_preview
+            disable_link_preview=disable_web_page_preview,
         )
 
     def send_video(
@@ -1135,7 +1355,7 @@ class MaxiBot:
         caption: Optional[str] = None,
         parse_mode: Optional[str] = None,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
-        disable_web_page_preview: Optional[bool] = None
+        disable_web_page_preview: Optional[bool] = None,
     ):
         """
         Отправляет сообщение с видео. Порядок первых позиционных параметров —
@@ -1188,7 +1408,7 @@ class MaxiBot:
         """
 
         if self._check_text_length(text=caption):
-            raise ValueError(f'caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}')
+            raise ValueError(f"caption должен быть меньше 4000 символов.\nСейчас их {len(caption)}")
         if isinstance(video, str) and video.startswith(("http://", "https://")):
             raise ValueError(
                 "MAX принимает URL только для изображений (send_photo). "
@@ -1200,14 +1420,16 @@ class MaxiBot:
         else:
             final_attachments.append(InputMedia(type="video", media=video).to_dict(api=self.api))
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
         return self._send_attachments(
-            chat_id, caption, final_attachments,
+            chat_id,
+            caption,
+            final_attachments,
             self._resolve_parse_mode(parse_mode),
-            disable_link_preview=disable_web_page_preview
+            disable_link_preview=disable_web_page_preview,
         )
 
     def delete_message(
@@ -1233,7 +1455,7 @@ class MaxiBot:
         chat_id: Union[str, int],
         message_id: str,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
-        parse_mode: Union[str, Any] = None
+        parse_mode: Union[str, Any] = None,
     ):
         """
         Метод изменения текстового сообщения `message_id` в чате `chat_id`
@@ -1258,7 +1480,7 @@ class MaxiBot:
         final_attachments = []
 
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
@@ -1268,7 +1490,7 @@ class MaxiBot:
             text=text,
             method="PUT",
             attachments=final_attachments,
-            parse_mode=self._resolve_parse_mode(parse_mode)
+            parse_mode=self._resolve_parse_mode(parse_mode),
         )
 
         if isinstance(response, dict) and response.get("success"):
@@ -1284,7 +1506,7 @@ class MaxiBot:
         chat_id: Union[str, int],
         message_id: str,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
-        parse_mode: Union[str, Any] = None
+        parse_mode: Union[str, Any] = None,
     ):
         """
         Метод изменения медиа сообщения `message_id` в чате `chat_id`
@@ -1315,14 +1537,14 @@ class MaxiBot:
         else:
             final_attachments.append(InputMedia(media=media).to_dict(api=self.api))
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
         text = get_text(media=media)
         parse_mode = get_parse_mode(
             media=media,
-            parse_mode=self._resolve_parse_mode(parse_mode, default="markdown")
+            parse_mode=self._resolve_parse_mode(parse_mode, default="markdown"),
         )
 
         response = self.api.send_message(
@@ -1330,7 +1552,7 @@ class MaxiBot:
             text=text,
             method="PUT",
             attachments=final_attachments,
-            parse_mode=parse_mode
+            parse_mode=parse_mode,
         )
 
         if isinstance(response, dict) and response.get("success"):
@@ -1345,7 +1567,7 @@ class MaxiBot:
         chat_id: Union[str, int],
         message_id: str,
         reply_markup: Union[InlineKeyboardMarkup, Any] = None,
-        parse_mode: Union[str, Any] = None
+        parse_mode: Union[str, Any] = None,
     ):
         """
         Метод изменения клавиатуры сообщения `message_id` в чате `chat_id`
@@ -1367,7 +1589,7 @@ class MaxiBot:
         if msg.photo:
             final_attachments.append(msg.photo.to_dict())
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
@@ -1376,7 +1598,7 @@ class MaxiBot:
             msg_id=message_id,
             method="PUT",
             attachments=final_attachments,
-            parse_mode=self._resolve_parse_mode(parse_mode, default="markdown")
+            parse_mode=self._resolve_parse_mode(parse_mode, default="markdown"),
         )
 
         if isinstance(response, dict) and response.get("success"):
@@ -1395,7 +1617,7 @@ class MaxiBot:
         parse_mode: Optional[str] = None,
         notify: bool = True,
         disable_web_page_preview: Optional[bool] = None,
-        reply_to_message_id: Optional[str] = None
+        reply_to_message_id: Optional[str] = None,
     ) -> Message:
         """
         Отправляет ответ на текущее сообщение/обновление
@@ -1430,7 +1652,7 @@ class MaxiBot:
         :rtype: Message
         """
         if self._check_text_length(text=text):
-            raise ValueError(f'text должен быть меньше 4000 символов\nСейчас их {len(text)}')
+            raise ValueError(f"text должен быть меньше 4000 символов\nСейчас их {len(text)}")
         if isinstance(chat_id, int):
             chat_id = str(chat_id)
 
@@ -1438,7 +1660,7 @@ class MaxiBot:
 
         # Если передана клавиатура, добавляем её как вложение
         if reply_markup:
-            if hasattr(reply_markup, 'to_attachment'):
+            if hasattr(reply_markup, "to_attachment"):
                 final_attachments.append(reply_markup.to_attachment())
             else:
                 final_attachments.append(reply_markup)
@@ -1455,9 +1677,9 @@ class MaxiBot:
                 parse_mode=self._resolve_parse_mode(parse_mode, default="markdown"),
                 notify=notify,
                 disable_link_preview=disable_web_page_preview,
-                link=link
+                link=link,
             ),
-            api=self.api
+            api=self.api,
         )
 
     def reply_to(self, message: Message, text: str, **kwargs) -> Message:
@@ -1521,10 +1743,11 @@ class MaxiBot:
         def yes_handler(callback):
             callback.answer(notification="да да")
         """
+
         def decorator(handler):
             filters = {}
             if data:
-                filters['data'] = data
+                filters["data"] = data
             filters.update(kwargs)
 
             handler_dict = self._build_handler_dict(handler, **filters)
@@ -1544,7 +1767,7 @@ class MaxiBot:
         """
         self.callback_query_handlers.append(handler_dict)
 
-    def _process_callback_query(self, callback: CallbackQuery):
+    def _process_callback_query(self, callback: CallbackQuery, data: dict = None):
         """
         Обрабатывает входящий callback-запрос
         Метод ищет подходящий обработчик среди зарегистрированных и вызывает первый соответствующий фильтрам
@@ -1554,14 +1777,10 @@ class MaxiBot:
 
         :return: None
         """
-        # print(f"Processing callback: id={callback.id}, data={callback.data}")
-        # print(f"Callback user: {callback.from_user}")
-
+        data = data or {}
         for handler in self.callback_query_handlers:
-            # print(f"Checking handler with filters: {handler['filters']}")
             if self._check_filters(callback, handler):
-                # print("Handler matched! Calling function...")
-                self._exec_task(handler["function"], callback)
+                self._exec_task(handler["function"], callback, **data)
                 break
         else:
             print("No matching handler found for callback")
@@ -1572,7 +1791,7 @@ class MaxiBot:
         text: Optional[str] = None,
         show_alert: Optional[bool] = None,
         url: Optional[str] = None,
-        cache_time: Optional[int] = None
+        cache_time: Optional[int] = None,
     ) -> bool:
         """
         Отвечает на callback-запрос от нажатия inline-кнопки.
@@ -1598,10 +1817,7 @@ class MaxiBot:
         :return: True если запрос выполнен успешно
         :rtype: bool
         """
-        response = self.api.answer_callback(
-            callback_id=callback_query_id,
-            notification=text
-        )
+        response = self.api.answer_callback(callback_id=callback_query_id, notification=text)
         return bool(response.get("success", False))
 
     def answer_inline_query(
@@ -1613,7 +1829,7 @@ class MaxiBot:
         next_offset: Optional[str] = None,
         switch_pm_text: Optional[str] = None,
         switch_pm_parameter: Optional[str] = None,
-        button: Optional[Any] = None
+        button: Optional[Any] = None,
     ) -> bool:
         """
         Заглушка для совместимости с telebot: сигнатура один в один с
@@ -1672,7 +1888,8 @@ class MaxiBot:
         logger.warning(
             "Обработчик %s зарегистрирован, но никогда не будет вызван: "
             "инлайн-режима в MAX Bot API нет (обновления inline_query "
-            "не существуют)", name
+            "не существуют)",
+            name,
         )
 
     def inline_handler(self, func, **kwargs):
@@ -1694,13 +1911,20 @@ class MaxiBot:
 
         :return: Декоратор, возвращающий функцию без изменений
         """
+
         def decorator(handler):
             self._warn_inline_handler_unsupported(handler)
             return handler
 
         return decorator
 
-    def register_inline_handler(self, callback: Callable, func: Callable, pass_bot: Optional[bool] = False, **kwargs):
+    def register_inline_handler(
+        self,
+        callback: Callable,
+        func: Callable,
+        pass_bot: Optional[bool] = False,
+        **kwargs,
+    ):
         """
         Заглушка для совместимости с telebot: сигнатура один в один с
         telebot.register_inline_handler. Обработчик никогда не будет
@@ -1734,13 +1958,16 @@ class MaxiBot:
 
         :return: Декоратор, возвращающий функцию без изменений
         """
+
         def decorator(handler):
             self._warn_inline_handler_unsupported(handler)
             return handler
 
         return decorator
 
-    def register_chosen_inline_handler(self, callback: Callable, func: Callable, pass_bot: Optional[bool] = False, **kwargs):
+    def register_chosen_inline_handler(
+        self, callback: Callable, func: Callable, pass_bot: Optional[bool] = False, **kwargs
+    ):
         """
         Заглушка для совместимости с telebot: сигнатура один в один с
         telebot.register_chosen_inline_handler. Обработчик никогда не
